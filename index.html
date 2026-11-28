@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DICOMx Studio</title>
+<meta name="description" content="DICOMx Studio by NMCalc: explore, edit and anonymise DICOM metadata in your browser. Single files, folders, CDs and zip archives. Nothing is uploaded.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2048%2048%22%20role=%22img%22%20aria-label=%22DICOM%20Studio%20logo%22%3E%3Cstyle%3E.dsl-scr%7Bfill:var(--panel,#ffffff)%7D.dsl-dig%7Bfill:var(--green-d,#2E7D32)%7D.dsl-chg%7Bfill:#F2A900%7D%3C/style%3E%3Crect%20x=%222.5%22%20y=%224%22%20width=%2243%22%20height=%2231%22%20rx=%224.5%22%20fill=%22#4CAF50%22/%3E%3Crect%20class=%22dsl-scr%22%20x=%226%22%20y=%227.5%22%20width=%2236%22%20height=%2224%22%20rx=%222%22/%3E%3Cg%20class=%22dsl-dig%22%20font-family=%22Consolas,'Cascadia%20Mono','SFMono-Regular',Menlo,monospace%22%20font-size=%226.4%22%20font-weight=%22700%22%3E%3Ctext%20x=%228.6%22%20y=%2214.6%22%20textLength=%2230.8%22%20lengthAdjust=%22spacingAndGlyphs%22%3E101001101%3C/text%3E%3Ctext%20x=%228.6%22%20y=%2221.6%22%20textLength=%2230.8%22%20lengthAdjust=%22spacingAndGlyphs%22%3E0110%3Ctspan%20class=%22dsl-chg%22%3E10%3C/tspan%3E011%3C/text%3E%3Ctext%20x=%228.6%22%20y=%2228.6%22%20textLength=%2230.8%22%20lengthAdjust=%22spacingAndGlyphs%22%3E100110010%3C/text%3E%3C/g%3E%3Cpath%20d=%22M19.5%2035h9l1.8%205.5h-12.6z%22%20fill=%22#388E3C%22/%3E%3Crect%20x=%2213%22%20y=%2240.5%22%20width=%2222%22%20height=%223.5%22%20rx=%221.75%22%20fill=%22#4CAF50%22/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/style.css">
+<script>try{var t=localStorage.getItem('dicomstudio-theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+</head>
+<body>
+<header class="appbar">
+  <a class="brand" href="https://nmcalc.com" title="NMCalc home">
+    <span class="mark" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><style>.dsl-scr{fill:var(--panel,#ffffff)}.dsl-dig{fill:var(--green-d,#2E7D32)}.dsl-chg{fill:#F2A900}</style><rect x="2.5" y="4" width="43" height="31" rx="4.5" fill="#4CAF50"/><rect class="dsl-scr" x="6" y="7.5" width="36" height="24" rx="2"/><g class="dsl-dig" font-family="Consolas,'Cascadia Mono','SFMono-Regular',Menlo,monospace" font-size="6.4" font-weight="700"><text x="8.6" y="14.6" textLength="30.8" lengthAdjust="spacingAndGlyphs">101001101</text><text x="8.6" y="21.6" textLength="30.8" lengthAdjust="spacingAndGlyphs">0110<tspan class="dsl-chg">10</tspan>011</text><text x="8.6" y="28.6" textLength="30.8" lengthAdjust="spacingAndGlyphs">100110010</text></g><path d="M19.5 35h9l1.8 5.5h-12.6z" fill="#388E3C"/><rect x="13" y="40.5" width="22" height="3.5" rx="1.75" fill="#4CAF50"/></svg></span>
+    <span class="wordmark" aria-label="DICOMx Studio"><b>DICOM<span class="wm-x">x</span></b><i>studio</i></span>
+  </a>
+  <span class="grow"></span>
+  <span class="privacy">Runs in your browser. Files are never uploaded.</span>
+  <button class="btn sm" id="btnCloseAll" hidden>Close files</button>
+  <button class="iconbtn" id="btnHelp" aria-label="How to use DICOMx Studio" title="How to use DICOMx Studio"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.2a2.6 2.6 0 0 1 5 1c0 1.8-2.5 2.2-2.5 3.8"/><circle cx="12" cy="17.3" r=".6" fill="currentColor"/></svg></button>
+  <button class="iconbtn" id="btnTheme" aria-label="Switch light or dark mode" title="Light / dark mode">
+    <svg id="icoMoon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+    <svg id="icoSun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" hidden><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+  </button>
+</header>
+
+<section id="home">
+  <div class="home-wrap">
+    <div class="drop" id="drop">
+      <div class="opencards">
+        <button class="opencard" id="btnOpenFile"><b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>Open file(s)</b><span>One DICOM image to explore, edit or anonymise. You can pick several.</span></button>
+        <button class="opencard" id="btnOpenFolder"><b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Open folder or CD</b><span>Scans every file, including CD layouts with a DICOMDIR and files without extensions.</span></button>
+        <button class="opencard" id="btnOpenZip"><b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M12 3v2M12 7v2M12 11v2M10 15h4v3h-4z"/></svg>Open zip archive</b><span>Unpacks the archive in your browser and lists every patient, study and series.</span></button>
+      </div>
+      <div class="hint">Or drop files, folders or a .zip anywhere on this page. Nothing is uploaded.</div>
+      <div class="samples">No files to hand? <button class="btn sm" id="btnSample">Load a sample thyroid study</button></div>
+    </div>
+  </div>
+</section>
+
+<section id="ws" hidden>
+  <div class="wsbar" id="wsbar"></div>
+  <div class="layout" id="layout">
+    <aside class="side" aria-label="Files">
+      <div class="side-head">
+        <div class="row"><input type="search" id="treeQ" placeholder="Filter patients, series, files" aria-label="Filter files"></div>
+        <div class="row">
+          <button class="btn sm" id="btnAll">Select all</button><button class="btn sm" id="btnNone">Select none</button>
+          <span class="hint" id="selCount"></span>
+        </div>
+      </div>
+      <div class="tree" id="tree" role="tree"></div>
+    </aside>
+    <main class="main">
+      <div class="tabs" role="tablist">
+        <button class="tab" role="tab" id="tabTags" aria-selected="true" aria-controls="paneTags">Tags</button>
+        <button class="tab" role="tab" id="tabAnon" aria-selected="false" aria-controls="paneAnon">Anonymise</button>
+        <button class="tab" role="tab" id="tabExport" aria-selected="false" aria-controls="paneExport">Export</button>
+        <span class="grow"></span>
+        <span class="curfile" id="curfile"></span>
+      </div>
+      <div class="banners" id="banners"></div>
+      <section class="pane on" id="paneTags" role="tabpanel">
+        <div class="tagbar">
+          <input type="search" id="q" placeholder="Search tag, name or value" aria-label="Search elements">
+          <label><input type="checkbox" id="chkChanged"> Changed only</label>
+          <button class="btn sm" id="btnExpand">Expand / collapse sequences</button>
+          <span class="grow"></span>
+          <button class="btn sm" id="btnPrevF" title="Previous file">&larr;</button><button class="btn sm" id="btnNextF" title="Next file">&rarr;</button>
+          <button class="btn sm" id="btnView">View image</button>
+          <button class="btn sm" id="btnCsv">Export tags (CSV)</button>
+          <button class="btn sm" id="btnAddTop">Add tag</button>
+        </div>
+        <div class="tagwork">
+          <div class="listwrap"><div class="list">
+            <div class="colhead"><span>Tag</span><span>VR</span><span>Name</span><span>Value</span></div>
+            <div id="list"></div>
+          </div></div>
+          <aside class="rail" aria-label="Editor">
+            <div id="editor"></div>
+            <div id="ops"></div>
+            <div id="editResults"></div>
+          </aside>
+        </div>
+        <div class="savebox" id="saveEdits"></div>
+      </section>
+      <section class="pane" id="paneExport" role="tabpanel">
+        <div class="anon">
+          <div class="anon-set" id="expSet"></div>
+          <div class="anon-main" id="expMain"></div>
+        </div>
+      </section>
+      <section class="pane" id="paneAnon" role="tabpanel">
+        <div class="anon">
+          <div class="anon-set" id="anonSet"></div>
+          <div class="anon-main" id="anonMain"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+</section>
+
+<footer class="credit">Made by <a href="https://www.linkedin.com/in/poovendhan-mathiyazhagan" target="_blank" rel="noopener">Poovendhan</a> &middot; <a href="https://nmcalc.com">NMCalc</a></footer>
+
+<div class="overlay" id="viewerOv" hidden>
+  <div class="viewer" role="dialog" aria-modal="true" aria-label="Image viewer">
+    <div class="vhead"><b id="vTitle">Viewer</b><span class="meta" id="vMeta"></span><button class="btn sm" id="vPrev" title="Previous image (Page Up)">&larr; Prev</button><button class="btn sm" id="vNext" title="Next image (Page Down)">Next &rarr;</button><button class="btn sm" id="vClose">Close</button></div>
+    <div class="vbody">
+      <div class="vcanvas" id="vCanvasBox"><canvas id="vCanvas"></canvas><div class="probe" id="vProbe"></div><div class="vmsg" id="vMsg" hidden></div></div>
+      <div class="vside">
+        <div><h3>Colour map</h3><div class="luts" id="vLuts"></div></div>
+        <div><h3>Window / level</h3>
+          <div class="sl"><label for="vWW">Width</label><input type="range" id="vWW"><input type="number" id="vWWn" aria-label="Window width"></div>
+          <div class="sl"><label for="vWC">Level</label><input type="range" id="vWC"><input type="number" id="vWCn" aria-label="Window level"></div>
+          <div class="btns" style="margin-top:6px"><button class="btn sm" id="vAuto">Auto</button><button class="btn sm" id="vFull">Full range</button><button class="btn sm" id="vFileWL">From file</button></div>
+          <div class="hint" style="margin-top:6px">Drag on the image: left/right changes width, up/down changes level. Scroll to zoom, Shift+drag to pan.</div>
+        </div>
+        <div><h3>Display</h3>
+          <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="vSmooth"> Smooth pixels</label>
+          <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="vSum"> Sum all frames</label>
+          <div class="btns" style="margin-top:6px"><button class="btn sm" id="vFit">Fit</button><button class="btn sm" id="v11">1:1</button></div>
+        </div>
+        <div><h3>Image</h3><div class="hint" id="vInfo"></div></div>
+      </div>
+    </div>
+    <div class="vfoot" id="vFoot"><button class="btn sm" id="vPlay">Play</button><input type="range" id="vFrame" min="0" max="0" value="0" aria-label="Frame"><span class="fr" id="vFr"></span><label class="hint" for="vFps">fps</label><input type="number" id="vFps" value="10" min="1" max="60" style="width:60px"></div>
+  </div>
+</div>
+<div class="overlay" id="welcomeOv" hidden>
+  <div class="modal welcome" role="dialog" aria-modal="true" aria-labelledby="wTitle">
+    <div class="w-head"><h2 id="wTitle">Welcome to DICOMx Studio</h2><p>See, edit, anonymise, convert and export DICOM files. Everything runs in your browser; files never leave your computer.</p></div>
+    <ol class="w-steps">
+      <li><b>Open</b><span>A single file, several files, a folder, a patient CD or a .zip. CD layouts with a DICOMDIR and files without extensions are recognised automatically.</span></li>
+      <li><b>Explore and edit</b><span>The <em>Tags</em> tab lists every element, including sequences and private tags. Select one to change it, and stage as many changes as you need. Each change shows old &rarr; new.</span></li>
+      <li><b>Anonymise</b><span>The <em>Anonymise</em> tab follows the DICOM PS3.15 standard. Pick Clinical, TCIA research or Basic, and preview exactly what changes in each file. You can keep a password-protected key to reverse it later in <em>Re-identify</em> mode.</span></li>
+      <li><b>Export</b><span>The <em>Export</em> tab writes NIfTI, NRRD, MetaImage or Interfile (the classic nuclear medicine format) for research and analysis software.</span></li>
+      <li><b>Save</b><span>Every saved file is re-read and checked against the original. Pixel data is never altered unless you choose a lossy format.</span></li>
+    </ol>
+    <div class="w-tools">
+      <div><b>Left panel</b><span>Patients, studies and series. Tick to select; &#x2715; leaves a file out of the saved copy.</span></div>
+      <div><b>Viewer</b><span>Double-click any image: colour maps, window/level, frames, cine.</span></div>
+      <div><b>Save format</b><span>Keep the original encoding, or convert to Explicit/Implicit VR, RLE, JPEG, JPEG-LS or JPEG 2000.</span></div>
+      <div><b>Light / dark</b><span>Moon button at the top right. The <b>?</b> button reopens this guide.</span></div>
+    </div>
+    <div class="btns w-foot"><button class="btn" id="wSample">Try a sample study</button><span class="grow" style="flex:1"></span><button class="btn primary" id="wStart">Get started</button></div>
+  </div>
+</div>
+<div class="overlay" id="dlgOv" hidden><div class="modal" id="dlg" role="dialog" aria-modal="true"></div></div>
+
+<input type="file" id="inFiles" multiple hidden>
+<input type="file" id="inFolder" webkitdirectory multiple hidden>
+<input type="file" id="inZip" accept=".zip,application/zip" hidden>
+<input type="file" id="inKey" accept=".json,application/json" hidden>
+
+<script src="vendor/fflate.min.js"></script>
+<script src="js/dictdata.js"></script>
+<script src="js/core.js"></script>
+<script src="js/anon-table.js"></script>
+<script src="js/anon.js"></script>
+<script src="js/reid.js"></script>
+<script src="js/dicomdir.js"></script>
+<script src="js/transcode.js"></script>
+<script src="js/export.js"></script>
+<script src="js/pixels.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

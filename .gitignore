@@ -1,0 +1,13 @@
+# Keep patient data and keys out of the repository
+*.dcm
+*.DCM
+*.ima
+DICOMDIR
+*.nii
+*.nii.gz
+*.nrrd
+*.mha
+*.img
+*.hdr
+*reidentification_key*
+*.zip
