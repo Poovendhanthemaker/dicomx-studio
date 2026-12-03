@@ -82,23 +82,50 @@
       studyUID: g(0x0020000D), studyDate: g(0x00080020), studyTime: g(0x00080030), studyDesc: g(0x00081030), accession: g(0x00080050),
       seriesUID: g(0x0020000E), seriesNum: n(0x00200011), seriesDesc: g(0x0008103E), modality: g(0x00080060), seriesTime: g(0x00080031),
       sop: g(0x00080018), sopClass: g(0x00080016), inst: n(0x00200013), rows: n(0x00280010), cols: n(0x00280011), frames: n(0x00280008) || 1,
-      ts: p.tsUID || (p.mode.explicit ? (p.mode.le ? '1.2.840.10008.1.2.1' : '1.2.840.10008.1.2.2') : '1.2.840.10008.1.2'), noMeta: !p.hasPreamble, pixels: !!D.getNode(r, 0x7FE00010)
+      ts: p.tsUID || (p.mode.explicit ? (p.mode.le ? '1.2.840.10008.1.2.1' : '1.2.840.10008.1.2.2') : '1.2.840.10008.1.2'), noMeta: !p.hasPreamble, pixels: !!p.pixelAt || !!D.getNode(r, 0x7FE00010)
     };
   }
+  const HEAD_BYTES = 64 * 1024; // enough for nearly every header; grows ×8 when a header is longer
   async function classify(e) {
-    let u8;
-    try { u8 = await getBytes(e); } catch (err) { e.kind = 'bad'; e.error = 'Could not read the file: ' + err.message; return; }
-    e.size = u8.length;
-    const pl = plausible(u8);
-    if (!pl) { e.kind = 'other'; if (!(e.src instanceof Uint8Array)) e.src = e.src; return; }
-    try {
-      const p = D.parseFile(u8);
-      if (DD.isDicomdir(p)) { e.kind = 'dicomdir'; try { e.ddSum = DD.summarize(p); } catch (x) { e.ddSum = null; e.ddError = x.message; } }
-      else if (p.root.children.length >= 2) { e.kind = 'dicom'; e.sum = summarize(p); e.notes = p.notes; }
-      else e.kind = 'other';
-    } catch (err) {
-      if (pl === 'dicm') { e.kind = 'bad'; e.error = err.message; } else e.kind = 'other';
+    const isFile = !(e.src instanceof Uint8Array);
+    const size = isFile ? e.src.size : e.src.length; e.size = size;
+    let len = isFile ? Math.min(size, HEAD_BYTES) : size, first = true, pl = null;
+    for (;;) {
+      let u8;
+      try { u8 = isFile ? new Uint8Array(await e.src.slice(0, len).arrayBuffer()) : e.src; }
+      catch (err) { e.kind = 'bad'; e.error = 'Could not read the file: ' + err.message; return; }
+      if (first) {
+        first = false;
+        if (isFile && isZip(u8)) { e.kind = 'zip'; return; }
+        pl = plausible(u8);
+        if (!pl) { e.kind = 'other'; return; }
+      }
+      try {
+        let p = D.parseFile(u8, { headerOnly: true, fullSize: size });
+        if (DD.isDicomdir(p)) {
+          if (u8.length < size) { len = size; continue; }
+          p = D.parseFile(u8); e.kind = 'dicomdir';
+          try { e.ddSum = DD.summarize(p); } catch (x) { e.ddSum = null; e.ddError = x.message; }
+        } else if (p.root.children.length + (p.pixelAt ? 1 : 0) >= 2) {
+          const ph = p.pixelHeader;
+          if (p.pixelAt && !ph && len < size) { len = Math.min(size, len * 8); continue; }
+          if (ph && ph.len !== 0xFFFFFFFF && p.pixelAt + ph.hdr + ph.len > size) { e.kind = 'bad'; e.error = 'Element ' + D.tagStr(ph.tag) + ' extends beyond the end of the file. The file may be truncated.'; return; }
+          e.kind = 'dicom'; e.sum = summarize(p); e.notes = p.notes;
+        }
+        else e.kind = 'other';
+        return;
+      } catch (err) {
+        if (err.needMore && len < size) { len = Math.min(size, len * 8); continue; }
+        if (pl === 'dicm') { e.kind = 'bad'; e.error = err.message; } else e.kind = 'other';
+        return;
+      }
     }
+  }
+  // Run fn over items, a few at a time (file reads overlap; parsing stays on one thread)
+  async function pool(items, n, fn) {
+    let next = 0;
+    const worker = async () => { while (next < items.length && !BP.stop) { const i = next++; await fn(items[i], i); } };
+    await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
   }
   function normPath(p) { return (p || '').replace(/\\/g, '/').replace(/^\/+/, ''); }
 
@@ -106,36 +133,51 @@
     // list: array of {file?:File, bytes?:Uint8Array, path}
     if (!list.length) return;
     S.busy = true;
-    showHomeProgress('Reading files…');
-    const ents = [];
+    busyStart('Opening ' + (label || (list.length + ' files')), 'files');
+    const ents = [], studies = new Set();
+    let total = 0, done = 0;
+    const unzip = async (it) => {
+      try {
+        busyShow(total ? done / total : 0, 'Unpacking ' + it.path + '…'); await sleep(0);
+        const buf = it.bytes || new Uint8Array(await it.file.arrayBuffer());
+        let files;
+        if (typeof Worker === 'undefined' || buf.length < 8e6) files = window.fflate.unzipSync(buf);
+        else files = await new Promise((res, rej) => { try { window.fflate.unzip(buf, (err, out) => err ? rej(err) : res(out)); } catch (x) { rej(x); } }).catch(() => window.fflate.unzipSync(buf));
+        const added = [];
+        for (const [name, data] of Object.entries(files)) {
+          if (name.endsWith('/') || /(^|\/)__MACOSX\//.test(name) || /(^|\/)\.DS_Store$/.test(name)) continue;
+          added.push({ id: nextId++, path: normPath(name), src: data, size: data.length, checked: true, removed: false });
+        }
+        return added;
+      } catch (err) { return [{ id: nextId++, path: it.path, kind: 'bad', error: 'Could not unpack this zip: ' + (err.message || err), checked: false, removed: false, src: new Uint8Array(0) }]; }
+    };
+    const scan = async (batch) => {
+      total += batch.length;
+      await pool(batch, 8, async (e) => {
+        if (!e.kind) await classify(e);
+        if (e.kind === 'dicom' && e.sum.studyUID) studies.add(e.sum.studyUID);
+        done++;
+        await busyStep(done, total, 0, 0.97, 'File ' + done.toLocaleString() + ' of ' + total.toLocaleString() + ' · ' + studies.size + ' stud' + (studies.size === 1 ? 'y' : 'ies') + ' found');
+      });
+    };
+    const first = [], zips = [];
     for (const it of list) {
-      let isz = /\.zip$/i.test(it.path);
-      if (!isz && it.file && it.file.size > 4) { try { isz = isZip(new Uint8Array(await it.file.slice(0, 4).arrayBuffer())); } catch (e) { isz = false; } }
-      if (isz) {
-        try {
-          const buf = it.bytes || new Uint8Array(await it.file.arrayBuffer());
-          showHomeProgress('Unpacking ' + it.path + '…');
-          let files;
-          if (typeof Worker === 'undefined' || buf.length < 8e6) files = window.fflate.unzipSync(buf);
-          else files = await new Promise((res, rej) => { try { window.fflate.unzip(buf, (err, out) => err ? rej(err) : res(out)); } catch (x) { rej(x); } }).catch(() => window.fflate.unzipSync(buf));
-          for (const [name, data] of Object.entries(files)) {
-            if (name.endsWith('/') || /(^|\/)__MACOSX\//.test(name) || /(^|\/)\.DS_Store$/.test(name)) continue;
-            ents.push({ id: nextId++, path: normPath(name), src: data, size: data.length, checked: true, removed: false });
-          }
-        } catch (err) { ents.push({ id: nextId++, path: it.path, kind: 'bad', error: 'Could not unpack this zip: ' + (err.message || err), checked: false, removed: false, src: new Uint8Array(0) }); }
-      } else ents.push({ id: nextId++, path: normPath(it.path), src: it.file || it.bytes, size: it.file ? it.file.size : it.bytes.length, checked: true, removed: false });
+      if (/\.zip$/i.test(it.path) || (it.bytes && isZip(it.bytes))) zips.push(it);
+      else first.push({ id: nextId++, path: normPath(it.path), src: it.file || it.bytes, size: it.file ? it.file.size : it.bytes.length, checked: true, removed: false });
     }
-    let i = 0;
-    for (const e of ents) {
-      if (!e.kind) await classify(e);
-      if (++i % 20 === 0) { showHomeProgress('Scanning ' + i + ' of ' + ents.length + ' files…'); await sleep(0); }
-    }
+    await scan(first);
+    for (const e of first) { if (e.kind === 'zip') zips.push({ file: e.src, path: e.path }); else ents.push(e); }
+    for (const z of zips) { if (BP.stop) break; const added = await unzip(z); ents.push(...added); await scan(added); }
+    if (BP.stop) { busyEnd('Stopped after ' + done.toLocaleString() + ' of ' + total.toLocaleString() + ' files. Nothing was opened.', true); S.busy = false; hideHomeProgress(); return; }
+    busyShow(0.98, 'Building the patient list…'); await sleep(0);
     S.statusMsg = ''; S.tab = 'tags'; S.entries = ents; S.source = label || ''; S.ops = []; S.sel = null; S.add = null; S.editResults = null; S.anonResults = null; S.anon.overrides = new Map(); S.anon.custom = new Map();
     S.treeOpen = new Set(); S.expanded = new Set();
     const dic = ents.filter(e => e.kind === 'dicom');
     for (const e of dic) { S.treeOpen.add('p:' + pkey(e)); S.treeOpen.add('s:' + skey(e)); }
     const series = new Set(dic.map(skeyR)); if (series.size <= 3) series.forEach(k => S.treeOpen.add('r:' + k));
     S.busy = false; hideHomeProgress();
+    const nst = new Set(dic.map(skey)).size;
+    busyEnd(dic.length.toLocaleString() + ' image' + (dic.length === 1 ? '' : 's') + ' · ' + nst + ' stud' + (nst === 1 ? 'y' : 'ies') + ' · ' + new Set(dic.map(pkey)).size + ' patient' + (new Set(dic.map(pkey)).size === 1 ? '' : 's'));
     if (!dic.length) {
       const others = ents.length;
       await dialog('<h2>No DICOM images found</h2><p>' + others + ' file' + (others === 1 ? ' was' : 's were') + ' read, but none of them is a DICOM image. ' + (ents.some(e => e.kind === 'dicomdir') ? 'A DICOMDIR was found, but the image files it lists were not included. Open the whole CD or folder instead of the DICOMDIR alone.' : '') + '</p>', [{ label: 'OK', value: 1, primary: true }]);
@@ -156,7 +198,7 @@
     const readAll = (dirReader) => new Promise((res) => { const acc = []; const step = () => dirReader.readEntries((b) => { if (!b.length) res(acc); else { acc.push(...b); step(); } }, () => res(acc)); step(); });
     const walk = async (en, prefix) => {
       if (!en) return;
-      if (en.isFile) { const f = await new Promise((res, rej) => en.file(res, rej)).catch(() => null); if (f) out.push({ file: f, path: prefix + f.name }); }
+      if (en.isFile) { const f = await new Promise((res, rej) => en.file(res, rej)).catch(() => null); if (f) { out.push({ file: f, path: prefix + f.name }); if (out.length % 250 === 0) showHomeProgress('Finding files… ' + out.length.toLocaleString() + ' found'); } }
       else if (en.isDirectory) { const kids = await readAll(en.createReader()); for (const k of kids) await walk(k, prefix + en.name + '/'); }
     };
     for (const en of items) await walk(en, '');
@@ -704,12 +746,8 @@
   }
 
   /* ================= output helpers ================= */
-  const canFolder = () => typeof window.showDirectoryPicker === 'function';
-  function outputChoiceHTML(many) {
-    if (!many) return '';
-    return '<div class="seg" role="group" aria-label="Save as"><button type="button" data-out="zip" aria-pressed="' + (S.out.mode === 'zip') + '">.zip</button>' + (canFolder() ? '<button type="button" data-out="folder" aria-pressed="' + (S.out.mode === 'folder') + '">Into a folder</button>' : '') + '</div>';
-  }
-  function bindOutputChoice(el) { el.querySelectorAll('[data-out]').forEach(b => b.onclick = () => { S.out.mode = b.dataset.out; document.querySelectorAll('[data-out]').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.out === S.out.mode))); }); }
+  function outputChoiceHTML() { return ''; } // results always download as one .zip
+  function bindOutputChoice() { }
   function commonRoot(paths) {
     if (!paths.length) return '';
     const split = paths.map(p => p.split('/'));
@@ -717,37 +755,7 @@
     const first = split[0][0];
     return split.every(s => s[0] === first) ? first + '/' : '';
   }
-  // Ask for a folder, make sure we may write to it, and pick a new subfolder name inside it (created when writing starts)
-  async function pickFolder(subName) {
-    let dir;
-    try { dir = await window.showDirectoryPicker({ id: 'dicomx-out', mode: 'readwrite' }); }
-    catch (e) {
-      if (e && e.name === 'AbortError') { await dialog('<h2>Nothing was saved</h2><p>No folder was chosen, or the browser’s question <b>“Let this site edit files?”</b> was cancelled. To save into a folder, choose it again and answer <b>Edit files</b>. Or switch to <b>.zip</b>.</p>', [{ label: 'OK', value: 1, primary: true }]); return 'cancel'; }
-      await dialog('<h2>That folder can’t be used</h2><p>' + esc((e && e.message) || 'The browser refused the folder.') + '</p><p>Browsers block some locations (your home folder, Desktop on some systems, and system folders). Make or choose an ordinary folder, such as one inside Documents, or switch to <b>.zip</b>.</p>', [{ label: 'OK', value: 1, primary: true }]);
-      return 'cancel';
-    }
-    try {
-      let st = dir.queryPermission ? await dir.queryPermission({ mode: 'readwrite' }) : 'granted';
-      if (st !== 'granted' && dir.requestPermission) st = await dir.requestPermission({ mode: 'readwrite' });
-      if (st !== 'granted') { await dialog('<h2>No permission to write there</h2><p>The browser did not allow this site to edit files in <b>' + esc(dir.name) + '</b>, so nothing was saved. Choose the folder again and answer <b>Edit files</b>, or switch to <b>.zip</b>.</p>', [{ label: 'OK', value: 1, primary: true }]); return 'cancel'; }
-    } catch (e) { /* older browsers: try writing anyway */ }
-    let name = subName, k = 1;
-    const taken = async (n) => { try { await dir.getDirectoryHandle(n); return true; } catch (e) { try { await dir.getFileHandle(n); return true; } catch (e2) { return false; } } };
-    while (await taken(name)) name = subName + ' (' + (++k) + ')';
-    return { parent: dir, name, label: dir.name + '/' + name };
-  }
   const clean = (n) => n.replace(/[<>:"\\|?*\x00-\x1F]/g, '_').replace(/[. ]+$/, '_') || '_';
-  async function writeFolder(target, files) {
-    const dir = await target.parent.getDirectoryHandle(target.name, { create: true });
-    let n = 0;
-    for (const f of files) {
-      const parts = f.path.split('/').filter(Boolean).map(clean); let d = dir;
-      for (const part of parts.slice(0, -1)) d = await d.getDirectoryHandle(part, { create: true });
-      const fh = await d.getFileHandle(parts[parts.length - 1], { create: true });
-      const w = await fh.createWritable(); await w.write(f.data); await w.close();
-      ++n; if (BP.on) { if (await busyStep(n, files.length, 0.93, 1, 'Writing file ' + n + ' of ' + files.length + ' into the folder')) throw new Error('stopped by you after ' + n + ' of ' + files.length + ' files'); } else if (n % 10 === 0) setStatus('Writing ' + n + ' of ' + files.length + '…');
-    }
-  }
   async function claudeDownloads() { try { if (window.claude && window.claude.use) return await window.claude.use('downloads'); } catch (e) { /* not in Claude */ } return null; }
   async function deliverOne(data, name, mime) {
     const dl = await claudeDownloads();
@@ -760,14 +768,6 @@
   }
   async function deliver(files, zipName, folder) {
     if (!files.length) { setStatus('Nothing to save.'); return; }
-    if (folder && folder !== 'cancel') {
-      try { await writeFolder(folder, files); S.savedTo = folder.label; setStatus('Saved ' + files.length + ' files into ' + folder.label + '.'); return 'folder'; }
-      catch (e) {
-        if (BP.stop) { setStatus('Stopped while writing. Delete the folder ' + folder.label + ', it is incomplete.'); return 'stopped'; }
-        await dialog('<h2>Writing to the folder failed</h2><p>' + esc(e.message || String(e)) + '</p><p>A .zip will be downloaded instead. Any files already written are in <b>' + esc(folder.label) + '</b> and are incomplete; delete that folder.</p>', [{ label: 'OK', value: 1, primary: true }]);
-        setStatus('Writing to the folder failed (' + e.message + '). Downloading a .zip instead.');
-      }
-    }
     let total = 0; for (const f of files) total += f.data.length;
     if (total > 3.9e9) { setStatus('Too large for one .zip (4 GB). Use "Into a folder", or select fewer files.'); return; }
     const parts = BP.on ? await D.makeZipAsync(files.map(f => ({ name: f.path, data: f.data })), (d, t) => busyShow(0.93 + 0.07 * (t ? d / t : 1), 'Packing ' + zipName + ' · ' + fmtSize(d) + ' of ' + fmtSize(t)), stopped)
@@ -834,8 +834,6 @@
   async function saveEdits() {
     if (S.busy) return;
     const many = S.entries.length > 1;
-    let folder = null;
-    if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder(clean((commonRoot(S.entries.filter(e => !e.removed).map(e => e.path)).replace(/\/$/, '') || 'dicom') + '_edited')); if (folder === 'cancel') return; }
     if (!(await prepareConversion(S.entries.filter(e => e.kind === 'dicom' && e.checked && !e.removed)))) return;
     S.busy = true; renderSaveEdits();
     busyStart('Saving edits', 'files');
@@ -898,8 +896,8 @@
     progress(null);
     S.editResults = { files: results, summary };
     if (!many) { const e = S.entries[0]; if (outs.length) { const base = e.path.split('/').pop(); const nm = /\.[A-Za-z0-9]{2,5}$/.test(base) ? base.replace(/(\.[^.]*)$/, '_edited$1') : base + '_edited.dcm'; await deliverOne(outs[0].data, nm, 'application/dicom'); } }
-    else if (await deliver(outs, (root ? root.replace(/\/$/, '') : 'dicom') + '_edited.zip', folder) === 'stopped') { busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderTags(); renderSaveEdits(); return; }
-    busyEnd(results.length + ' file' + (results.length === 1 ? '' : 's') + ' saved' + (folder ? ' into ' + folder.label : ''));
+    else if (await deliver(outs, (root ? root.replace(/\/$/, '') : 'dicom') + '_edited.zip', null) === 'stopped') { busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderTags(); renderSaveEdits(); return; }
+    busyEnd(results.length + ' file' + (results.length === 1 ? '' : 's') + ' saved');
     S.busy = false; renderTags(); renderSaveEdits();
   }
 
@@ -1064,8 +1062,6 @@
       const ok = await dialog('<h2>Keep original folder names?</h2><p>Folder and file names are copied as they are. On many systems they contain the patient’s name or ID, which would undo the anonymisation.</p>', [{ label: 'Cancel', value: false }, { label: 'Keep names', value: true, primary: true }]);
       if (!ok) return;
     }
-    let folder = null;
-    if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder('anonymised_' + new Date().toISOString().slice(0, 10)); if (folder === 'cancel') return; }
     if (!(await prepareConversion(sel))) return;
     S.busy = true; renderAnonMain();
     busyStart('Anonymising', 'files');
@@ -1164,14 +1160,14 @@
     S.anonResults = { ok, failed, files, summary, patients: sess.patients.size, excluded: S.entries.filter(x => x.kind === 'other').length };
     if (outs.length) {
       if (!many && outs.length === 1) await deliverOne(outs[0].data, outs[0].path.split('/').pop().replace(/\.dcm$/i, '') + '.dcm', 'application/dicom');
-      else if (await deliver(outs, 'anonymised_' + new Date().toISOString().slice(0, 10) + '.zip', folder) === 'stopped') { S.anon.lastKey = null; S.anonResults = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderAnonMain(); return; }
+      else if (await deliver(outs, 'anonymised_' + new Date().toISOString().slice(0, 10) + '.zip', null) === 'stopped') { S.anon.lastKey = null; S.anonResults = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderAnonMain(); return; }
     }
     if (ok && S.anon.lastKey) {
       busyShow(1, 'Saving the re-identification key as a separate file');
       await sleep(400); // let the browser start the first download before the second
       await downloadKeyJson();
     }
-    busyEnd(ok + ' file' + (ok === 1 ? '' : 's') + ' anonymised' + (folder ? ' into ' + folder.label : '') + (failed ? ', ' + failed + ' failed' : '') + ' · ' + sess.patients.size + ' patient' + (sess.patients.size === 1 ? '' : 's') + (S.anon.keySaved ? ' · key saved' : (S.anon.lastKey ? ' · key NOT saved yet' : '')));
+    busyEnd(ok + ' file' + (ok === 1 ? '' : 's') + ' anonymised' + (failed ? ', ' + failed + ' failed' : '') + ' · ' + sess.patients.size + ' patient' + (sess.patients.size === 1 ? '' : 's') + (S.anon.keySaved ? ' · key saved' : (S.anon.lastKey ? ' · key NOT saved yet' : '')));
     S.busy = false; renderAnonMain();
   }
   async function downloadKey() {
@@ -1253,8 +1249,6 @@
     const key = S.anon.loadedKey; if (!key) return;
     const rows = (await reidMatches()).filter(r => r.p); if (!rows.length) return;
     const many = rows.length > 1 || S.entries.some(x => x.kind === 'dicomdir');
-    let folder = null;
-    if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder('reidentified_' + new Date().toISOString().slice(0, 10)); if (folder === 'cancel') return; }
     if (!(await prepareConversion(rows.map(r => r.e)))) return;
     S.busy = true; renderReidMain();
     busyStart('Re-identifying', 'files');
@@ -1293,8 +1287,8 @@
     }
     progress(null);
     S.anon.reidResults = { ok, failed, uids, unshifted, files, summary };
-    if (outs.length) { if (!many && outs.length === 1) await deliverOne(outs[0].data, outs[0].path.split('/').pop().replace(/\.dcm$/i, '') + '_reidentified.dcm', 'application/dicom'); else if (await deliver(outs, 'reidentified_' + new Date().toISOString().slice(0, 10) + '.zip', folder) === 'stopped') { S.anon.reidResults = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderReidMain(); return; } }
-    busyEnd(ok + ' file' + (ok === 1 ? '' : 's') + ' re-identified' + (folder ? ' into ' + folder.label : '') + (failed ? ', ' + failed + ' failed' : ''));
+    if (outs.length) { if (!many && outs.length === 1) await deliverOne(outs[0].data, outs[0].path.split('/').pop().replace(/\.dcm$/i, '') + '_reidentified.dcm', 'application/dicom'); else if (await deliver(outs, 'reidentified_' + new Date().toISOString().slice(0, 10) + '.zip', null) === 'stopped') { S.anon.reidResults = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderReidMain(); return; } }
+    busyEnd(ok + ' file' + (ok === 1 ? '' : 's') + ' re-identified' + (failed ? ', ' + failed + ' failed' : ''));
     S.busy = false; renderReidMain();
   }
 
@@ -1360,8 +1354,6 @@
     if (S.busy) return;
     const jobs = exportJobs(); if (!jobs.length) return;
     const x = S.exp;
-    let folder = null;
-    if (S.out.mode === 'folder' && canFolder()) { folder = await pickFolder('dicom_export_' + x.format + '_' + new Date().toISOString().slice(0, 10)); if (folder === 'cancel') return; }
     if (jobs.some(files => files.some(f => TX.DECODER[f.sum.ts])) && !TX.codecsReady()) {
       setStatus('Loading image decoders (first time only)…');
       try { await TX.loadCodecs('vendor/'); } catch (err) { setStatus(err.message); }
@@ -1402,9 +1394,9 @@
     }
     if (BP.stop) { busyEnd('Stopped at series ' + i + ' of ' + jobs.length + '. Nothing was saved.', true); setStatus('Stopped. Nothing was saved.'); S.busy = false; renderExport(); return; }
     x.results = results;
-    if (outs.length && await deliver(outs, 'dicom_export_' + x.format + '_' + new Date().toISOString().slice(0, 10) + '.zip', folder) === 'stopped') { x.results = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderExport(); return; }
+    if (outs.length && await deliver(outs, 'dicom_export_' + x.format + '_' + new Date().toISOString().slice(0, 10) + '.zip', null) === 'stopped') { x.results = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderExport(); return; }
     const okN = results.filter(r => !r.error).length;
-    busyEnd(okN + ' volume' + (okN === 1 ? '' : 's') + ' exported' + (folder ? ' into ' + folder.label : '') + (results.length - okN ? ', ' + (results.length - okN) + ' failed' : ''));
+    busyEnd(okN + ' volume' + (okN === 1 ? '' : 's') + ' exported' + (results.length - okN ? ', ' + (results.length - okN) + ' failed' : ''));
     S.busy = false; renderExport();
   }
 

@@ -108,8 +108,19 @@
   }
 
   /* ---------------- parser ---------------- */
-  function parseFile(input) {
+  // opts.headerOnly: stop at the pixel data (group 7FE0 and after) and accept that u8 may be only the
+  // first part of a file of opts.fullSize bytes. Throws NeedMore when the part given was too short.
+  class NeedMore extends Error { constructor() { super('need more bytes'); this.needMore = true; } }
+  function parseFile(input, opts) {
     const u8 = input instanceof Uint8Array ? input : new Uint8Array(input);
+    const headerOnly = !!(opts && opts.headerOnly), partial = headerOnly && opts.fullSize > u8.length;
+    if (partial) {
+      let f;
+      try { f = parseFile(u8, { headerOnly: true, fullSize: u8.length }); }
+      catch (e) { if (e instanceof DicomError || e.needMore) throw new NeedMore(); throw e; }
+      if (!f.pixelAt) throw new NeedMore(); // ended inside the part we have: can't be sure nothing follows
+      return f;
+    }
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
     const file = { u8, dv, hasPreamble: false, meta: [], root: null, tail: null, notes: [], readOnlyReason: null };
     let pos = 0;
@@ -147,6 +158,11 @@
     let p = pos;
     while (p < u8.length) {
       if (p + 8 > u8.length || allZero(u8, p)) { file.tail = [p, u8.length]; break; }
+      if (headerOnly && (mode.le ? dv.getUint16(p, true) : dv.getUint16(p, false)) >= 0x7FE0) {
+        file.pixelAt = p; file.headerOnly = true;
+        try { const h = readHeader(ctx, p, mode, u8.length); file.pixelHeader = { tag: h.tag, len: h.len, hdr: h.hdr }; } catch (e) { /* header itself cut off: caller reads more */ }
+        break;
+      }
       const n = readElement(ctx, p, u8.length, mode, rootCont);
       rootCont.children.push(n); p = n.end;
     }
@@ -158,6 +174,7 @@
     const sop = metaCont.children.find(n => n.tag === 0x00020002);
     if (sop && sop.value && bytesToAscii(sop.value).replace(/[\0 ]+$/, '') === '1.2.840.10008.1.3.10')
       file.readOnlyReason = 'This is a DICOMDIR. It stores byte offsets to other files, so changing any length would corrupt it. Opened read-only.';
+    if (headerOnly && !file.pixelAt) file.headerOnly = true;
     if (rootCont.children.some(n => n.tag === 0xFFFAFFFA))
       file.notes.push('This file contains a Digital Signatures Sequence. Any edit will invalidate the signature.');
     return file;
