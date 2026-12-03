@@ -768,35 +768,57 @@
     return (c ^ 0xFFFFFFFF) >>> 0;
   }
   function makeZip(entries) {
+    const z = zipWriter(entries.length);
+    for (const e of entries) z.add(e.name, e.data);
+    return z.finish();
+  }
+  // Same output as makeZip, but yields to the page between files and reports progress (bytes done, total bytes)
+  async function makeZipAsync(entries, onProgress, shouldStop) {
+    const z = zipWriter(entries.length);
+    let total = 0, done = 0, last = performance.now();
+    for (const e of entries) total += e.data.length;
+    for (const e of entries) {
+      if (shouldStop && shouldStop()) return null;
+      z.add(e.name, e.data); done += e.data.length;
+      if (performance.now() - last > 40) { if (onProgress) onProgress(done, total); await new Promise(r => setTimeout(r, 0)); last = performance.now(); }
+    }
+    if (onProgress) onProgress(total, total);
+    return z.finish();
+  }
+  function zipWriter(count) {
     const parts = [], central = []; let offset = 0;
     const d = new Date();
     const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
     const dosDate = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
-    for (const e of entries) {
-      const name = new TextEncoder().encode(e.name), crc = crc32(e.data), size = e.data.length;
-      const lh = new Uint8Array(30 + name.length), dv = new DataView(lh.buffer);
-      dv.setUint32(0, 0x04034b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 0x0800, true); dv.setUint16(8, 0, true);
-      dv.setUint16(10, dosTime, true); dv.setUint16(12, dosDate, true); dv.setUint32(14, crc, true);
-      dv.setUint32(18, size, true); dv.setUint32(22, size, true); dv.setUint16(26, name.length, true); dv.setUint16(28, 0, true);
-      lh.set(name, 30);
-      const ch = new Uint8Array(46 + name.length), cv = new DataView(ch.buffer);
-      cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(8, 0x0800, true); cv.setUint16(10, 0, true);
-      cv.setUint16(12, dosTime, true); cv.setUint16(14, dosDate, true); cv.setUint32(16, crc, true);
-      cv.setUint32(20, size, true); cv.setUint32(24, size, true); cv.setUint16(28, name.length, true);
-      cv.setUint32(42, offset, true); ch.set(name, 46);
-      parts.push(lh, e.data); central.push(ch); offset += lh.length + size;
-    }
-    let csize = 0; for (const c of central) { parts.push(c); csize += c.length; }
-    const eo = new Uint8Array(22), ev = new DataView(eo.buffer);
-    ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, entries.length, true); ev.setUint16(10, entries.length, true);
-    ev.setUint32(12, csize, true); ev.setUint32(16, offset, true);
-    parts.push(eo);
-    return parts;
+    return {
+      add(nameStr, data) {
+        const name = new TextEncoder().encode(nameStr), crc = crc32(data), size = data.length;
+        const lh = new Uint8Array(30 + name.length), dv = new DataView(lh.buffer);
+        dv.setUint32(0, 0x04034b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 0x0800, true); dv.setUint16(8, 0, true);
+        dv.setUint16(10, dosTime, true); dv.setUint16(12, dosDate, true); dv.setUint32(14, crc, true);
+        dv.setUint32(18, size, true); dv.setUint32(22, size, true); dv.setUint16(26, name.length, true); dv.setUint16(28, 0, true);
+        lh.set(name, 30);
+        const ch = new Uint8Array(46 + name.length), cv = new DataView(ch.buffer);
+        cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(8, 0x0800, true); cv.setUint16(10, 0, true);
+        cv.setUint16(12, dosTime, true); cv.setUint16(14, dosDate, true); cv.setUint32(16, crc, true);
+        cv.setUint32(20, size, true); cv.setUint32(24, size, true); cv.setUint16(28, name.length, true);
+        cv.setUint32(42, offset, true); ch.set(name, 46);
+        parts.push(lh, data); central.push(ch); offset += lh.length + size;
+      },
+      finish() {
+        let csize = 0; for (const c of central) { parts.push(c); csize += c.length; }
+        const eo = new Uint8Array(22), ev = new DataView(eo.buffer);
+        ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, count, true); ev.setUint16(10, count, true);
+        ev.setUint32(12, csize, true); ev.setUint32(16, offset, true);
+        parts.push(eo);
+        return parts;
+      }
+    };
   }
 
   return {
     loadDict, walk, getNode, getStr, getNums, setBytes, setText, removeNode, clearSequence, insertNode, upsertText, upsertSequence, readNumbers, trimPad, pad, CHARSET_VRS, LONG_VRS, normalizeDateTime, writeHeader, itemHeader, parseFile, applyOps, serialize, concat, verify, describe, prepareValue, tagInfo, tagStr, hex8, humanName,
-    lookupKeyword, searchDict, lockReason, opKey, findContainer, containerFor, makeZip, crc32,
+    lookupKeyword, searchDict, lockReason, opKey, findContainer, containerFor, makeZip, makeZipAsync, crc32,
     EXPL_LE, IMPL_LE, EXPL_BE, VR_SET, HEX_VRS, NUM_VRS, TEXT_VRS, DicomError, MAX_HEX, hexOf, decodeText
   };
 });

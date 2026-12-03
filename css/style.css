@@ -293,3 +293,24 @@ progress { width: 160px; accent-color: var(--green); }
   .tagbar input[type=search] { width: 100%; }
 }
 @media (prefers-reduced-motion: no-preference) { .row, .tnode { transition: background .1s; } }
+
+/* ---------- progress bar pinned to the top during long jobs ---------- */
+#busyBar { position: fixed; top: 0; left: 0; right: 0; z-index: 900; pointer-events: none; }
+#busyBar[hidden] { display: none; }
+#busyBar .bb-track { height: 4px; background: rgba(76,175,80,.18); }
+#busyBar .bb-fill { height: 100%; width: 0; background: var(--green); transition: width .25s ease; box-shadow: 0 0 8px rgba(76,175,80,.6); }
+#busyBar .bb-pill { pointer-events: auto; margin: 8px auto 0; width: max-content; max-width: calc(100vw - 24px); display: flex; align-items: center; gap: 12px;
+  background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 8px 10px 8px 16px; box-shadow: 0 6px 24px rgba(0,0,0,.16); font-size: 14px; }
+#busyBar .bb-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+#busyBar .bb-title { font-weight: 700; }
+#busyBar .bb-detail { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 52vw; }
+#busyBar .bb-pct { font-weight: 700; font-variant-numeric: tabular-nums; color: var(--green-d); min-width: 3.2em; text-align: right; }
+#busyBar .bb-stop { border: 1px solid var(--line); background: transparent; color: var(--ink); border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+#busyBar .bb-stop:hover { border-color: #c62828; color: #c62828; }
+#busyBar .bb-spin { width: 16px; height: 16px; border-radius: 50%; border: 2.5px solid rgba(76,175,80,.25); border-top-color: var(--green); animation: bbspin .8s linear infinite; flex: none; }
+#busyBar.done .bb-spin { animation: none; border-color: var(--green); background: var(--green); }
+#busyBar.stopped .bb-spin { animation: none; border-color: #c62828; background: #c62828; }
+#busyBar.stopped .bb-fill { background: #c62828; box-shadow: none; }
+@keyframes bbspin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #busyBar .bb-spin { animation: none; } #busyBar .bb-fill { transition: none; } }
+@media (max-width: 760px) { #busyBar .bb-pill { width: calc(100vw - 24px); gap: 8px; border-radius: 16px; } #busyBar .bb-detail { max-width: none; white-space: normal; } }

@@ -589,7 +589,7 @@
     const n = S.ops.length;
     const can = (n || removed || S.out.ts !== 'keep') && !S.busy;
     const many = S.entries.length > 1;
-    let h = '<span class="hint">' + (n ? n + ' staged change' + (n > 1 ? 's' : '') : 'No staged changes') + (removed ? ' · ' + removed + ' file' + (removed > 1 ? 's' : '') + ' left out' : '') + '</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span><progress id="prog" hidden></progress>';
+    let h = '<span class="hint">' + (n ? n + ' staged change' + (n > 1 ? 's' : '') : 'No staged changes') + (removed ? ' · ' + removed + ' file' + (removed > 1 ? 's' : '') + ' left out' : '') + '</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span>';
     const verb = n || removed ? 'edited' : (S.out.ts !== 'keep' ? 'converted' : 'edited');
     h += formatSelectHTML('outTsEdit') + outputChoiceHTML(many) + '<button class="btn primary" id="btnSaveEdits"' + (can ? '' : ' disabled') + '>' + (many ? 'Save ' + verb + ' copy' : 'Save ' + verb + ' file') + '</button>';
     const note = formatNote(); if (note) h += '<div style="flex-basis:100%;text-align:right">' + note + '</div>';
@@ -728,31 +728,83 @@
       for (const part of parts.slice(0, -1)) d = await d.getDirectoryHandle(part, { create: true });
       const fh = await d.getFileHandle(parts[parts.length - 1], { create: true });
       const w = await fh.createWritable(); await w.write(f.data); await w.close();
-      if (++n % 10 === 0) setStatus('Writing ' + n + ' of ' + files.length + '…');
+      ++n; if (BP.on) { if (await busyStep(n, files.length, 0.93, 1, 'Writing file ' + n + ' of ' + files.length + ' into the folder')) throw new Error('stopped by you after ' + n + ' of ' + files.length + ' files'); } else if (n % 10 === 0) setStatus('Writing ' + n + ' of ' + files.length + '…');
     }
   }
   async function claudeDownloads() { try { if (window.claude && window.claude.use) return await window.claude.use('downloads'); } catch (e) { /* not in Claude */ } return null; }
   async function deliverOne(data, name, mime) {
     const dl = await claudeDownloads();
-    if (dl && !/\.(csv|txt|json|zip)$/i.test(name)) { await deliver([{ path: name, data }], name.replace(/\.[^.]*$/, '') + '.zip', null); return; }
-    if (dl) { try { await dl.save({ filename: name, data: new Blob([data]) }); setStatus('Saved ' + name + '.'); } catch (e) { setStatus(e && e.code === 'declined' ? 'Save cancelled.' : (e && e.code === 'rejected_extension' ? 'This file type cannot be downloaded in this view.' : 'Could not save: ' + ((e && e.message) || 'unavailable here'))); } return; }
+    if (dl && !/\.(csv|txt|json|zip)$/i.test(name)) { await deliver([{ path: name, data }], name.replace(/\.[^.]*$/, '') + '.zip', null); return true; }
+    if (dl) { try { await dl.save({ filename: name, data: new Blob([data]) }); setStatus('Saved ' + name + '.'); return true; } catch (e) { setStatus(e && e.code === 'declined' ? 'Save cancelled.' : (e && e.code === 'rejected_extension' ? 'This file type cannot be downloaded in this view.' : 'Could not save: ' + ((e && e.message) || 'unavailable here'))); return false; } }
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], { type: mime || 'application/octet-stream' })); a.download = name;
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     setStatus('Download started: ' + name);
+    return true;
   }
   async function deliver(files, zipName, folder) {
     if (!files.length) { setStatus('Nothing to save.'); return; }
     if (folder && folder !== 'cancel') { try { await writeFolder(folder, files); setStatus('Saved ' + files.length + ' files into the folder you chose.'); return; } catch (e) { setStatus('Writing to the folder failed (' + e.message + '). Downloading a .zip instead.'); } }
     let total = 0; for (const f of files) total += f.data.length;
     if (total > 3.9e9) { setStatus('Too large for one .zip (4 GB). Use "Into a folder", or select fewer files.'); return; }
-    const parts = D.makeZip(files.map(f => ({ name: f.path, data: f.data })));
+    const parts = BP.on ? await D.makeZipAsync(files.map(f => ({ name: f.path, data: f.data })), (d, t) => busyShow(0.93 + 0.07 * (t ? d / t : 1), 'Packing ' + zipName + ' · ' + fmtSize(d) + ' of ' + fmtSize(t)), stopped)
+      : D.makeZip(files.map(f => ({ name: f.path, data: f.data })));
+    if (!parts) { setStatus('Stopped. Nothing was saved.'); return 'stopped'; }
+    if (BP.on) busyShow(1, 'Handing ' + zipName + ' to your browser…');
     const dl = await claudeDownloads();
     if (dl) { try { await dl.save({ filename: zipName, data: new Blob(parts, { type: 'application/zip' }) }); setStatus('Saved ' + zipName + ' (' + files.length + ' files).'); } catch (e) { setStatus(e && e.code === 'declined' ? 'Save cancelled.' : 'Could not save: ' + ((e && e.message) || 'unavailable here')); } return; }
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(parts, { type: 'application/zip' })); a.download = zipName;
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 120000);
     setStatus('Download started: ' + zipName + ' (' + files.length + ' files, ' + fmtSize(total) + ').');
   }
-  function progress(v, max) { const p = $('#prog'); if (!p) return; if (v == null) { p.hidden = true; return; } p.hidden = false; p.max = max; p.value = v; }
+  /* ---------- progress bar pinned to the top while a long job runs ---------- */
+  const BP = { on: false, t0: 0, yieldAt: 0, title: '', unit: '', stop: false, frac: 0, shown: 0, title0: '' };
+  function busyStart(title, unit) {
+    let el = $('#busyBar');
+    if (!el) {
+      el = document.createElement('div'); el.id = 'busyBar'; el.setAttribute('role', 'progressbar'); el.setAttribute('aria-valuemin', '0'); el.setAttribute('aria-valuemax', '100');
+      el.innerHTML = '<div class="bb-track"><div class="bb-fill"></div></div><div class="bb-pill"><span class="bb-spin" aria-hidden="true"></span><div class="bb-text"><b class="bb-title"></b><span class="bb-detail"></span></div><span class="bb-pct"></span><button type="button" class="bb-stop">Stop</button></div>';
+      document.body.appendChild(el);
+      el.querySelector('.bb-stop').onclick = () => { BP.stop = true; const b = el.querySelector('.bb-stop'); b.disabled = true; b.textContent = 'Stopping…'; };
+    }
+    clearTimeout(BP.hideT);
+    Object.assign(BP, { on: true, t0: performance.now(), yieldAt: performance.now(), title, unit: unit || '', stop: false, frac: 0, title0: BP.on ? BP.title0 : document.title });
+    const b = el.querySelector('.bb-stop'); b.disabled = false; b.textContent = 'Stop'; b.hidden = false;
+    el.classList.remove('done', 'stopped'); el.hidden = false;
+    busyShow(0, 'Starting…');
+  }
+  function busyShow(frac, detail) {
+    if (!BP.on) return;
+    const el = $('#busyBar'); if (!el) return;
+    BP.frac = Math.max(0, Math.min(1, frac));
+    const pct = Math.floor(BP.frac * 100), secs = (performance.now() - BP.t0) / 1000;
+    let eta = '';
+    if (BP.frac > 0.04 && BP.frac < 0.995 && secs > 2) { const left = secs * (1 - BP.frac) / BP.frac; eta = left < 60 ? ' · about ' + Math.max(1, Math.round(left / 5) * 5 || 1) + ' s left' : ' · about ' + Math.round(left / 60) + ' min left'; }
+    el.querySelector('.bb-fill').style.width = (BP.frac * 100).toFixed(1) + '%';
+    el.querySelector('.bb-title').textContent = BP.title;
+    el.querySelector('.bb-detail').textContent = (detail || '') + eta;
+    el.querySelector('.bb-pct').textContent = pct + '%';
+    el.setAttribute('aria-valuenow', String(pct)); el.setAttribute('aria-valuetext', BP.title + ' ' + pct + '%');
+    document.title = '(' + pct + '%) ' + BP.title0;
+  }
+  // Report item i of n for a stage spanning [a,b] of the whole job; yields to the page every ~50 ms so the bar actually moves
+  async function busyStep(i, n, a, b, detail) {
+    busyShow(a + (b - a) * (n ? i / n : 1), detail);
+    if (performance.now() - BP.yieldAt > 50) { await sleep(0); BP.yieldAt = performance.now(); }
+    return BP.stop;
+  }
+  function busyEnd(msg, stopped) {
+    const el = $('#busyBar'); BP.on = false; document.title = BP.title0 || document.title;
+    if (!el) return;
+    el.classList.add(stopped ? 'stopped' : 'done');
+    el.querySelector('.bb-fill').style.width = stopped ? el.querySelector('.bb-fill').style.width : '100%';
+    el.querySelector('.bb-pct').textContent = stopped ? '' : '100%';
+    el.querySelector('.bb-detail').textContent = msg || '';
+    el.querySelector('.bb-stop').hidden = true;
+    clearTimeout(BP.hideT); BP.hideT = setTimeout(() => { if (!BP.on) el.hidden = true; }, stopped ? 4000 : 2500);
+  }
+  const stopped = () => BP.stop;
+  function progress() { /* replaced by the top progress bar */ }
+  const fmtName = (id) => { const f = EXP.FORMATS.find(f => f.id === id); return f ? f.name : id; };
 
   /* ================= save edits ================= */
   async function saveEdits() {
@@ -762,13 +814,14 @@
     if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder(); if (folder === 'cancel') return; }
     if (!(await prepareConversion(S.entries.filter(e => e.kind === 'dicom' && e.checked && !e.removed)))) return;
     S.busy = true; renderSaveEdits();
+    busyStart('Saving edits', 'files');
     const outs = [], results = [], byPath = new Map(), bySop = new Map();
     const dicom = S.entries.filter(e => e.kind === 'dicom' || e.kind === 'other' || e.kind === 'bad');
     const root = commonRoot(S.entries.filter(e => !e.removed).map(e => e.path));
     const rel = (p) => root && p.startsWith(root) ? p.slice(root.length) : p;
     let i = 0;
     for (const e of dicom) {
-      progress(++i, dicom.length); if (i % 10 === 0) { setStatus('Processing ' + i + ' of ' + dicom.length + '…'); await sleep(0); }
+      if (await busyStep(i++, dicom.length, 0, 0.9, 'File ' + i + ' of ' + dicom.length + (S.out.ts !== 'keep' ? ' · editing and converting' : ' · editing and verifying'))) break;
       if (e.removed) continue;
       const bytes = await getBytes(e);
       if (e.kind !== 'dicom') { outs.push({ path: rel(e.path), data: bytes }); continue; }
@@ -802,9 +855,11 @@
       }
       results.push(r);
     }
+    if (BP.stop) { busyEnd('Stopped after ' + (i - 1) + ' of ' + dicom.length + ' files. Nothing was saved.', true); setStatus('Stopped. Nothing was saved.'); S.busy = false; renderTags(); renderSaveEdits(); return; }
     for (const e of S.entries) if (e.removed && e.kind === 'dicom') { const ent = { removed: true }; byPath.set(e.path.toLowerCase(), ent); if (e.sum.sop) bySop.set(e.sum.sop, ent); }
     const summary = [];
     for (const dd of S.entries.filter(x => x.kind === 'dicomdir')) {
+      busyShow(0.91, 'Updating the DICOMDIR index');
       try {
         const p = D.parseFile(await getBytes(dd));
         const dir = dd.path.includes('/') ? dd.path.slice(0, dd.path.lastIndexOf('/')) : '';
@@ -819,7 +874,8 @@
     progress(null);
     S.editResults = { files: results, summary };
     if (!many) { const e = S.entries[0]; if (outs.length) { const base = e.path.split('/').pop(); const nm = /\.[A-Za-z0-9]{2,5}$/.test(base) ? base.replace(/(\.[^.]*)$/, '_edited$1') : base + '_edited.dcm'; await deliverOne(outs[0].data, nm, 'application/dicom'); } }
-    else await deliver(outs, (root ? root.replace(/\/$/, '') : 'dicom') + '_edited.zip', folder);
+    else if (await deliver(outs, (root ? root.replace(/\/$/, '') : 'dicom') + '_edited.zip', folder) === 'stopped') { busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderTags(); renderSaveEdits(); return; }
+    busyEnd(results.length + ' file' + (results.length === 1 ? '' : 's') + ' saved');
     S.busy = false; renderTags(); renderSaveEdits();
   }
 
@@ -939,7 +995,7 @@
     } else h += '<div class="card"><div class="hint">Select a DICOM file on the left to preview what will change.</div></div>';
     // results
     if (S.anonResults) h += anonResultsHTML(S.anonResults);
-    h += '<div class="savebox"><span class="hint">' + sel.length + ' file' + (sel.length === 1 ? '' : 's') + ' selected' + (S.ops.length ? ' · your ' + S.ops.length + ' staged edit' + (S.ops.length > 1 ? 's are' : ' is') + ' applied first' : '') + '</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span><progress id="prog" hidden></progress>' + formatSelectHTML('outTsAnon') + outputChoiceHTML(sel.length > 1 || S.entries.some(x => x.kind === 'dicomdir')) +
+    h += '<div class="savebox"><span class="hint">' + sel.length + ' file' + (sel.length === 1 ? '' : 's') + ' selected' + (S.ops.length ? ' · your ' + S.ops.length + ' staged edit' + (S.ops.length > 1 ? 's are' : ' is') + ' applied first' : '') + '</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span>' + formatSelectHTML('outTsAnon') + outputChoiceHTML(sel.length > 1 || S.entries.some(x => x.kind === 'dicomdir')) +
       '<button class="btn primary" id="btnAnon"' + (sel.length && !S.busy ? '' : ' disabled') + '>Anonymise ' + (sel.length === 1 ? 'file' : sel.length + ' files') + '</button>' + (formatNote() ? '<div style="flex-basis:100%;text-align:right">' + formatNote() + '</div>' : '') + '</div>';
     $('#anonMain').innerHTML = h; bindOutputChoice($('#anonMain')); bindFormatSelect($('#anonMain'), renderAnonMain);
     $('#anonMain').querySelectorAll('[data-pid]').forEach(inp => inp.onchange = () => { const v = inp.value.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''); if (v) S.anon.custom.set(inp.dataset.pid, v); else S.anon.custom.delete(inp.dataset.pid); renderAnonMain(); });
@@ -953,7 +1009,7 @@
   function anonResultsHTML(R) {
     let h = '<div class="card"><h3>Result</h3><div class="report">';
     h += '<div class="rep"><div class="' + (R.failed ? 'bad' : 'good') + '">' + (R.ok + ' file' + (R.ok === 1 ? '' : 's') + ' anonymised and verified') + (R.failed ? ', ' + R.failed + ' failed' : '') + '</div><div>Pixel data identical to the original in every saved file. ' + R.patients + ' patient' + (R.patients === 1 ? '' : 's') + ' mapped to new IDs. ' + R.excluded + ' non-DICOM file' + (R.excluded === 1 ? '' : 's') + ' left out (they can contain the patient’s name).</div>' +
-      '<div class="btns" style="margin-top:6px"><button class="btn sm" id="btnKeyJson">Download re-identification key (.json' + (S.anon.reidPassword ? ', password-protected' : '') + ')</button><button class="btn sm" id="btnKey">Download key as table (.csv)</button></div><div class="hint">Keep the .json key to reverse this later in Re-identify mode; the .csv is a readable list (' + esc(REID.FIELDS.filter(fd => S.anon.reidFields.has(fd.id)).map(fd => fd.label).join(', ') || 'new IDs only') + '). Both contain patient identity: store them securely and never share them with the anonymised data.' + (S.anon.reidPassword ? ' The .csv is never encrypted.' : '') + '</div></div></div>';
+      (S.anon.keySaved ? '<div class="good" style="margin-top:6px">Key saved as ' + esc(S.anon.keySaved) + ', separately from the anonymised files.</div>' : '<div class="bad" style="margin-top:6px">The key has not been saved yet. Download it now, or these files can never be re-identified.</div>') + '<div class="btns" style="margin-top:6px"><button class="btn sm" id="btnKeyJson">' + (S.anon.keySaved ? 'Download the key again' : 'Download re-identification key') + ' (.json' + (S.anon.reidPassword ? ', password-protected' : '') + ')</button><button class="btn sm" id="btnKey">Download key as table (.csv)</button></div><div class="hint">Keep the .json key to reverse this later in Re-identify mode; the .csv is a readable list (' + esc(REID.FIELDS.filter(fd => S.anon.reidFields.has(fd.id)).map(fd => fd.label).join(', ') || 'new IDs only') + '). Both contain patient identity: store them securely and never share them with the anonymised data.' + (S.anon.reidPassword ? ' The .csv is never encrypted.' : '') + '</div></div></div>';
     for (const x of R.summary) h += '<div class="rep">' + x + '</div>';
     const conv = R.files.filter(f => f.conv);
     if (conv.length) { const c0 = conv[0].conv, allId = conv.every(f => f.conv.lossy || (f.conv.pixel && f.conv.pixel.identical)); h += '<div class="rep"><div class="good">' + conv.length + ' file' + (conv.length === 1 ? '' : 's') + ' converted to ' + esc(c0.to) + '</div><div>' + (c0.lossy ? 'Lossy conversion: pixel values changed (see each file).' : (allId ? 'Every pixel value checked after conversion: identical.' : '')) + '</div></div>'; }
@@ -973,6 +1029,11 @@
   async function runAnon() {
     if (S.busy) return;
     const sel = selectedDicom(); if (!sel.length) return;
+    if (S.anon.lastKey && !S.anon.keySaved) {
+      const go = await dialog('<h2>Save the last key first?</h2><p>The re-identification key from your previous run has not been saved. Running again replaces it, and those files can then never be re-identified.</p>', [{ label: 'Cancel', value: 'cancel' }, { label: 'Discard it and continue', value: 'go' }, { label: 'Download key', value: 'save', primary: true }]);
+      if (go === 'cancel' || go == null) return;
+      if (go === 'save' && !(await downloadKeyJson())) return;
+    }
     const hasDD = S.entries.some(x => x.kind === 'dicomdir');
     const many = sel.length > 1 || hasDD;
     if (!S.anon.rename && many) {
@@ -983,6 +1044,7 @@
     if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder(); if (folder === 'cancel') return; }
     if (!(await prepareConversion(sel))) return;
     S.busy = true; renderAnonMain();
+    busyStart('Anonymising', 'files');
     const sess = makeSession(); S.lastSession = sess;
     const collector = REID.createCollector(REID.FIELDS.filter(fd => S.anon.reidFields.has(fd.id)).map(fd => fd.id));
     const order = treeOrder(); sel.sort((x, y) => order.indexOf(x.id) - order.indexOf(y.id));
@@ -993,7 +1055,7 @@
     const naming = new Map(); // patient newId -> {studies: Map}
     let ok = 0, failed = 0, i = 0;
     for (const e of sel) {
-      progress(++i, sel.length); if (i % 5 === 0) { setStatus('Anonymising ' + i + ' of ' + sel.length + '…'); await sleep(0); }
+      if (await busyStep(i++, sel.length, 0, 0.9, 'File ' + i + ' of ' + sel.length + ' · patient ' + Math.max(1, sess.patients.size) + (failed ? ' · ' + failed + ' failed' : ''))) break;
       const r = { inPath: e.path };
       try {
         const bytes = await getBytes(e);
@@ -1035,8 +1097,10 @@
       } catch (err) { r.error = err.message; failed++; }
       files.push(r);
     }
+    if (BP.stop) { busyEnd('Stopped after ' + (i - 1) + ' of ' + sel.length + ' files. Nothing was saved.', true); setStatus('Stopped. Nothing was saved and no key was made.'); S.busy = false; renderAnonMain(); return; }
     const summary = [];
     if (ddEntry && ok) {
+      busyShow(0.91, 'Rebuilding the DICOMDIR index');
       try {
         const p = D.parseFile(await getBytes(ddEntry));
         const dir = ddEntry.path.includes('/') ? ddEntry.path.slice(0, ddEntry.path.lastIndexOf('/')) : '';
@@ -1072,12 +1136,18 @@
       } catch (err) { summary.push('<div class="bad">The DICOMDIR could not be rebuilt (' + esc(err.message) + '), so it was left out. The anonymised files are complete without it.</div>'); }
     }
     progress(null);
-    S.anon.lastKey = collector.build(sess, { uids: S.anon.reidUids, profile: { preset: S.anon.preset, options: S.anon.opts, idPrefix: S.anon.idPrefix } });
+    S.anon.lastKey = collector.build(sess, { uids: S.anon.reidUids, profile: { preset: S.anon.preset, options: S.anon.opts, idPrefix: S.anon.idPrefix } }); S.anon.keySaved = false;
     S.anonResults = { ok, failed, files, summary, patients: sess.patients.size, excluded: S.entries.filter(x => x.kind === 'other').length };
     if (outs.length) {
       if (!many && outs.length === 1) await deliverOne(outs[0].data, outs[0].path.split('/').pop().replace(/\.dcm$/i, '') + '.dcm', 'application/dicom');
-      else await deliver(outs, 'anonymised_' + new Date().toISOString().slice(0, 10) + '.zip', folder);
+      else if (await deliver(outs, 'anonymised_' + new Date().toISOString().slice(0, 10) + '.zip', folder) === 'stopped') { S.anon.lastKey = null; S.anonResults = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderAnonMain(); return; }
     }
+    if (ok && S.anon.lastKey) {
+      busyShow(1, 'Saving the re-identification key as a separate file');
+      await sleep(400); // let the browser start the first download before the second
+      await downloadKeyJson();
+    }
+    busyEnd(ok + ' file' + (ok === 1 ? '' : 's') + ' anonymised' + (failed ? ', ' + failed + ' failed' : '') + ' · ' + sess.patients.size + ' patient' + (sess.patients.size === 1 ? '' : 's') + (S.anon.keySaved ? ' · key saved' : (S.anon.lastKey ? ' · key NOT saved yet' : '')));
     S.busy = false; renderAnonMain();
   }
   async function downloadKey() {
@@ -1088,7 +1158,10 @@
     const key = S.anon.lastKey; if (!key) return;
     let obj = key;
     if (S.anon.reidPassword) { try { obj = await REID.encrypt(key, S.anon.reidPassword); } catch (e) { setStatus(e.message); return; } }
-    await deliverOne(new TextEncoder().encode(JSON.stringify(obj, null, 1)), 'reidentification_key_' + new Date().toISOString().slice(0, 10) + '.json', 'application/json');
+    const name = 'reidentification_key_' + new Date().toISOString().slice(0, 10) + '.json';
+    const ok = await deliverOne(new TextEncoder().encode(JSON.stringify(obj, null, 1)), name, 'application/json');
+    if (ok) { S.anon.keySaved = name + (S.anon.reidPassword ? ' (password-protected)' : ''); if (!S.busy) renderAnonMain(); }
+    return ok;
   }
 
   /* ---------- re-identify mode ---------- */
@@ -1139,7 +1212,7 @@
         R.files.filter(f => f.error || (f.missing && f.missing.length)).slice(0, 50).map(f => '<div class="rep"><div class="mono" style="color:var(--ink)">' + esc(f.path) + '</div>' + (f.error ? '<div class="bad">' + esc(f.error) + '</div>' : '<div class="wn">Not restored (not in the key): ' + esc(f.missing.join(', ')) + '</div>') + '</div>').join('') + '</div></div>';
     }
     const n = a.loadedKey ? (await reidMatches()).filter(r => r.p).length : 0;
-    m += '<div class="savebox"><span class="hint">' + n + ' file' + (n === 1 ? '' : 's') + ' to re-identify</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span><progress id="prog" hidden></progress>' + formatSelectHTML('outTsReid') + outputChoiceHTML(n > 1 || S.entries.some(x => x.kind === 'dicomdir')) + '<button class="btn primary" id="btnReid"' + (n && !S.busy ? '' : ' disabled') + '>Re-identify ' + (n === 1 ? 'file' : n + ' files') + '</button></div>';
+    m += '<div class="savebox"><span class="hint">' + n + ' file' + (n === 1 ? '' : 's') + ' to re-identify</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span>' + formatSelectHTML('outTsReid') + outputChoiceHTML(n > 1 || S.entries.some(x => x.kind === 'dicomdir')) + '<button class="btn primary" id="btnReid"' + (n && !S.busy ? '' : ' disabled') + '>Re-identify ' + (n === 1 ? 'file' : n + ' files') + '</button></div>';
     $('#anonMain').innerHTML = m; bindOutputChoice($('#anonMain')); bindFormatSelect($('#anonMain'), renderReidMain);
     $('#btnReid').onclick = runReid;
   }
@@ -1160,11 +1233,12 @@
     if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder(); if (folder === 'cancel') return; }
     if (!(await prepareConversion(rows.map(r => r.e)))) return;
     S.busy = true; renderReidMain();
+    busyStart('Re-identifying', 'files');
     const idx = REID.index(key), outs = [], files = [], byPath = new Map(), bySop = new Map();
     const root = commonRoot(S.entries.map(e => e.path)), rel = (p) => root && p.startsWith(root) ? p.slice(root.length) : p;
     let ok = 0, failed = 0, uids = 0, unshifted = 0, i = 0;
     for (const { e } of rows) {
-      progress(++i, rows.length); if (i % 5 === 0) { setStatus('Re-identifying ' + i + ' of ' + rows.length + '\u2026'); await sleep(0); }
+      if (await busyStep(i++, rows.length, 0, 0.9, 'File ' + i + ' of ' + rows.length)) break;
       const r = { path: rel(e.path) };
       try {
         const bytes = await getBytes(e), p = D.parseFile(bytes);
@@ -1178,9 +1252,11 @@
       } catch (err) { r.error = err.message; failed++; }
       files.push(r);
     }
+    if (BP.stop) { busyEnd('Stopped after ' + (i - 1) + ' of ' + rows.length + ' files. Nothing was saved.', true); setStatus('Stopped. Nothing was saved.'); S.busy = false; renderReidMain(); return; }
     const summary = [];
     const ddEntry = S.entries.find(x => x.kind === 'dicomdir');
     if (ddEntry && ok) {
+      busyShow(0.91, 'Updating the DICOMDIR index');
       try {
         const p = D.parseFile(await getBytes(ddEntry)), dir = ddEntry.path.includes('/') ? ddEntry.path.slice(0, ddEntry.path.lastIndexOf('/')) : '';
         const res = DD.rewrite(p, { dirPrefix: dir, resolve: (lp, sop) => { const ent = byPath.get(lp) || (sop ? bySop.get(sop) : null); if (!ent) return null; return { outPath: root + ent.outPath, file: ent.file }; } });
@@ -1193,7 +1269,8 @@
     }
     progress(null);
     S.anon.reidResults = { ok, failed, uids, unshifted, files, summary };
-    if (outs.length) { if (!many && outs.length === 1) await deliverOne(outs[0].data, outs[0].path.split('/').pop().replace(/\.dcm$/i, '') + '_reidentified.dcm', 'application/dicom'); else await deliver(outs, 'reidentified_' + new Date().toISOString().slice(0, 10) + '.zip', folder); }
+    if (outs.length) { if (!many && outs.length === 1) await deliverOne(outs[0].data, outs[0].path.split('/').pop().replace(/\.dcm$/i, '') + '_reidentified.dcm', 'application/dicom'); else if (await deliver(outs, 'reidentified_' + new Date().toISOString().slice(0, 10) + '.zip', folder) === 'stopped') { S.anon.reidResults = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderReidMain(); return; } }
+    busyEnd(ok + ' file' + (ok === 1 ? '' : 's') + ' re-identified' + (failed ? ', ' + failed + ' failed' : ''));
     S.busy = false; renderReidMain();
   }
 
@@ -1250,7 +1327,7 @@
       m += '</div></div>';
     }
     const fmtObj = EXP.FORMATS.find(f => f.id === x.format);
-    m += '<div class="savebox"><span class="hint">' + jobs.length + ' series · ' + esc(fmtObj.name) + '</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span><progress id="prog" hidden></progress>' +
+    m += '<div class="savebox"><span class="hint">' + jobs.length + ' series · ' + esc(fmtObj.name) + '</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span>' +
       '<button class="btn primary" id="btnExport"' + (jobs.length && !S.busy ? '' : ' disabled') + '>Export ' + (jobs.length === 1 ? 'series' : jobs.length + ' series') + '</button></div>';
     $('#expMain').innerHTML = m;
     $('#btnExport').onclick = runExport;
@@ -1264,15 +1341,28 @@
       try { await TX.loadCodecs('vendor/'); } catch (err) { setStatus(err.message); }
     }
     S.busy = true; renderExport();
+    busyStart('Exporting to ' + fmtName(x.format), 'series');
     const outs = [], results = [], used = new Set();
-    let i = 0;
+    const totalFiles = jobs.reduce((n, f) => n + f.length, 0) || 1;
+    let i = 0, filesDone = 0;
+    const fr = () => filesDone / totalFiles;
     for (const files of jobs) {
-      progress(++i, jobs.length); setStatus('Exporting ' + i + ' of ' + jobs.length + '…'); await sleep(0);
+      i++;
       const name = jobName(files, used);
+      if (await busyStep(filesDone, totalFiles, 0, 0.9, 'Series ' + i + ' of ' + jobs.length + ' · ' + name)) break;
       try {
         const order = treeOrder(); files.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
-        const parsed = []; for (const f of files) parsed.push(D.parseFile(await getBytes(f)));
+        const parsed = [];
+        for (const f of files) {
+          parsed.push(D.parseFile(await getBytes(f))); filesDone += 0.6;
+          if (await busyStep(filesDone, totalFiles, 0, 0.9, 'Series ' + i + ' of ' + jobs.length + ' · reading image ' + parsed.length + ' of ' + files.length)) break;
+        }
+        if (BP.stop) break;
+        busyShow(0.9 * fr(), 'Series ' + i + ' of ' + jobs.length + ' · building the volume');
+        await sleep(0);
         const vols = EXP.buildVolumes(parsed);
+        busyShow(0.9 * fr(), 'Series ' + i + ' of ' + jobs.length + ' · writing ' + fmtName(x.format));
+        await sleep(0);
         vols.forEach((vol, k) => {
           const base = name + (vols.length > 1 ? '_' + (vol.label || 'part' + (k + 1)).replace(/[^A-Za-z0-9]+/g, '') : '');
           if (!x.withIds) { delete vol.meta.StudyDate; delete vol.meta.SeriesInstanceUID; delete vol.meta.SeriesTime; delete vol.meta.AcquisitionTime; delete vol.meta.RadiopharmaceuticalStartTime; }
@@ -1282,10 +1372,13 @@
           results.push({ name: base, label: vol.label, dims: [vol.nx, vol.ny, vol.nz, vol.nt], spacing: vol.spacing, dtype: vol.dtype.name, notes: vol.notes });
         });
       } catch (err) { results.push({ name, error: err.message }); }
+      filesDone = jobs.slice(0, i).reduce((n, f) => n + f.length, 0);
     }
-    progress(null);
+    if (BP.stop) { busyEnd('Stopped at series ' + i + ' of ' + jobs.length + '. Nothing was saved.', true); setStatus('Stopped. Nothing was saved.'); S.busy = false; renderExport(); return; }
     x.results = results;
-    if (outs.length) await deliver(outs, 'dicom_export_' + x.format + '_' + new Date().toISOString().slice(0, 10) + '.zip', null);
+    if (outs.length && await deliver(outs, 'dicom_export_' + x.format + '_' + new Date().toISOString().slice(0, 10) + '.zip', null) === 'stopped') { x.results = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderExport(); return; }
+    const okN = results.filter(r => !r.error).length;
+    busyEnd(okN + ' volume' + (okN === 1 ? '' : 's') + ' exported' + (results.length - okN ? ', ' + (results.length - okN) + ' failed' : ''));
     S.busy = false; renderExport();
   }
 
@@ -1563,7 +1656,7 @@
     if (S.ops.length) { const go = await dialog('<h2>Close these files?</h2><p>You have ' + S.ops.length + ' staged change' + (S.ops.length > 1 ? 's' : '') + ' that you have not saved.</p>', [{ label: 'Cancel', value: false }, { label: 'Close without saving', value: true, primary: true }]); if (!go) return; }
     S.entries = []; S.ops = []; S.cur = null; S.curBytes = null; S.parsed = null; render();
   };
-  window.addEventListener('beforeunload', (e) => { if (S.ops.length) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', (e) => { if (S.ops.length || S.busy || (S.anon.lastKey && !S.anon.keySaved)) { e.preventDefault(); e.returnValue = ''; } });
   /* first-run welcome */
   function showWelcome() { $('#welcomeOv').hidden = false; setTimeout(() => $('#wStart').focus(), 0); }
   function closeWelcome() { $('#welcomeOv').hidden = true; try { localStorage.setItem('dicomstudio-welcomed', '1'); } catch (e) { /* storage unavailable */ } }
