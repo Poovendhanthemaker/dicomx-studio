@@ -594,7 +594,7 @@
     h += formatSelectHTML('outTsEdit') + outputChoiceHTML(many) + '<button class="btn primary" id="btnSaveEdits"' + (can ? '' : ' disabled') + '>' + (many ? 'Save ' + verb + ' copy' : 'Save ' + verb + ' file') + '</button>';
     const note = formatNote(); if (note) h += '<div style="flex-basis:100%;text-align:right">' + note + '</div>';
     $('#saveEdits').innerHTML = h; bindOutputChoice($('#saveEdits')); bindFormatSelect($('#saveEdits'), renderSaveEdits);
-    $('#btnSaveEdits').onclick = saveEdits;
+    $('#btnSaveEdits').onclick = guard(saveEdits, () => { renderTags(); renderSaveEdits(); });
   }
   function renderEditResults() {
     const el = $('#editResults'); const R = S.editResults;
@@ -709,7 +709,7 @@
     if (!many) return '';
     return '<div class="seg" role="group" aria-label="Save as"><button type="button" data-out="zip" aria-pressed="' + (S.out.mode === 'zip') + '">.zip</button>' + (canFolder() ? '<button type="button" data-out="folder" aria-pressed="' + (S.out.mode === 'folder') + '">Into a folder</button>' : '') + '</div>';
   }
-  function bindOutputChoice(el) { el.querySelectorAll('[data-out]').forEach(b => b.onclick = () => { S.out.mode = b.dataset.out; el.querySelectorAll('[data-out]').forEach(x => x.setAttribute('aria-pressed', x === b)); }); }
+  function bindOutputChoice(el) { el.querySelectorAll('[data-out]').forEach(b => b.onclick = () => { S.out.mode = b.dataset.out; document.querySelectorAll('[data-out]').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.out === S.out.mode))); }); }
   function commonRoot(paths) {
     if (!paths.length) return '';
     const split = paths.map(p => p.split('/'));
@@ -717,14 +717,31 @@
     const first = split[0][0];
     return split.every(s => s[0] === first) ? first + '/' : '';
   }
-  async function pickFolder() {
-    try { return await window.showDirectoryPicker({ mode: 'readwrite' }); }
-    catch (e) { if (e && e.name === 'AbortError') return 'cancel'; setStatus('Saving into a folder is not available here, so a .zip will be downloaded instead.'); return null; }
+  // Ask for a folder, make sure we may write to it, and pick a new subfolder name inside it (created when writing starts)
+  async function pickFolder(subName) {
+    let dir;
+    try { dir = await window.showDirectoryPicker({ id: 'dicomx-out', mode: 'readwrite' }); }
+    catch (e) {
+      if (e && e.name === 'AbortError') { await dialog('<h2>Nothing was saved</h2><p>No folder was chosen, or the browser’s question <b>“Let this site edit files?”</b> was cancelled. To save into a folder, choose it again and answer <b>Edit files</b>. Or switch to <b>.zip</b>.</p>', [{ label: 'OK', value: 1, primary: true }]); return 'cancel'; }
+      await dialog('<h2>That folder can’t be used</h2><p>' + esc((e && e.message) || 'The browser refused the folder.') + '</p><p>Browsers block some locations (your home folder, Desktop on some systems, and system folders). Make or choose an ordinary folder, such as one inside Documents, or switch to <b>.zip</b>.</p>', [{ label: 'OK', value: 1, primary: true }]);
+      return 'cancel';
+    }
+    try {
+      let st = dir.queryPermission ? await dir.queryPermission({ mode: 'readwrite' }) : 'granted';
+      if (st !== 'granted' && dir.requestPermission) st = await dir.requestPermission({ mode: 'readwrite' });
+      if (st !== 'granted') { await dialog('<h2>No permission to write there</h2><p>The browser did not allow this site to edit files in <b>' + esc(dir.name) + '</b>, so nothing was saved. Choose the folder again and answer <b>Edit files</b>, or switch to <b>.zip</b>.</p>', [{ label: 'OK', value: 1, primary: true }]); return 'cancel'; }
+    } catch (e) { /* older browsers: try writing anyway */ }
+    let name = subName, k = 1;
+    const taken = async (n) => { try { await dir.getDirectoryHandle(n); return true; } catch (e) { try { await dir.getFileHandle(n); return true; } catch (e2) { return false; } } };
+    while (await taken(name)) name = subName + ' (' + (++k) + ')';
+    return { parent: dir, name, label: dir.name + '/' + name };
   }
-  async function writeFolder(dir, files) {
+  const clean = (n) => n.replace(/[<>:"\\|?*\x00-\x1F]/g, '_').replace(/[. ]+$/, '_') || '_';
+  async function writeFolder(target, files) {
+    const dir = await target.parent.getDirectoryHandle(target.name, { create: true });
     let n = 0;
     for (const f of files) {
-      const parts = f.path.split('/'); let d = dir;
+      const parts = f.path.split('/').filter(Boolean).map(clean); let d = dir;
       for (const part of parts.slice(0, -1)) d = await d.getDirectoryHandle(part, { create: true });
       const fh = await d.getFileHandle(parts[parts.length - 1], { create: true });
       const w = await fh.createWritable(); await w.write(f.data); await w.close();
@@ -743,7 +760,14 @@
   }
   async function deliver(files, zipName, folder) {
     if (!files.length) { setStatus('Nothing to save.'); return; }
-    if (folder && folder !== 'cancel') { try { await writeFolder(folder, files); setStatus('Saved ' + files.length + ' files into the folder you chose.'); return; } catch (e) { setStatus('Writing to the folder failed (' + e.message + '). Downloading a .zip instead.'); } }
+    if (folder && folder !== 'cancel') {
+      try { await writeFolder(folder, files); S.savedTo = folder.label; setStatus('Saved ' + files.length + ' files into ' + folder.label + '.'); return 'folder'; }
+      catch (e) {
+        if (BP.stop) { setStatus('Stopped while writing. Delete the folder ' + folder.label + ', it is incomplete.'); return 'stopped'; }
+        await dialog('<h2>Writing to the folder failed</h2><p>' + esc(e.message || String(e)) + '</p><p>A .zip will be downloaded instead. Any files already written are in <b>' + esc(folder.label) + '</b> and are incomplete; delete that folder.</p>', [{ label: 'OK', value: 1, primary: true }]);
+        setStatus('Writing to the folder failed (' + e.message + '). Downloading a .zip instead.');
+      }
+    }
     let total = 0; for (const f of files) total += f.data.length;
     if (total > 3.9e9) { setStatus('Too large for one .zip (4 GB). Use "Into a folder", or select fewer files.'); return; }
     const parts = BP.on ? await D.makeZipAsync(files.map(f => ({ name: f.path, data: f.data })), (d, t) => busyShow(0.93 + 0.07 * (t ? d / t : 1), 'Packing ' + zipName + ' · ' + fmtSize(d) + ' of ' + fmtSize(t)), stopped)
@@ -811,7 +835,7 @@
     if (S.busy) return;
     const many = S.entries.length > 1;
     let folder = null;
-    if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder(); if (folder === 'cancel') return; }
+    if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder(clean((commonRoot(S.entries.filter(e => !e.removed).map(e => e.path)).replace(/\/$/, '') || 'dicom') + '_edited')); if (folder === 'cancel') return; }
     if (!(await prepareConversion(S.entries.filter(e => e.kind === 'dicom' && e.checked && !e.removed)))) return;
     S.busy = true; renderSaveEdits();
     busyStart('Saving edits', 'files');
@@ -875,7 +899,7 @@
     S.editResults = { files: results, summary };
     if (!many) { const e = S.entries[0]; if (outs.length) { const base = e.path.split('/').pop(); const nm = /\.[A-Za-z0-9]{2,5}$/.test(base) ? base.replace(/(\.[^.]*)$/, '_edited$1') : base + '_edited.dcm'; await deliverOne(outs[0].data, nm, 'application/dicom'); } }
     else if (await deliver(outs, (root ? root.replace(/\/$/, '') : 'dicom') + '_edited.zip', folder) === 'stopped') { busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderTags(); renderSaveEdits(); return; }
-    busyEnd(results.length + ' file' + (results.length === 1 ? '' : 's') + ' saved');
+    busyEnd(results.length + ' file' + (results.length === 1 ? '' : 's') + ' saved' + (folder ? ' into ' + folder.label : ''));
     S.busy = false; renderTags(); renderSaveEdits();
   }
 
@@ -1002,7 +1026,7 @@
     $('#anonMain').querySelectorAll('[data-ov]').forEach(s => s.onchange = () => { const t = +s.dataset.ov; if (s.value) a.overrides.set(t, s.value); else a.overrides.delete(t); S.anonResults = null; renderAnonMain(); });
     const sa = $('#oShowAll'); if (sa) sa.onchange = () => { a.showAll = sa.checked; renderAnonMain(); };
     const co = $('#btnClearOv'); if (co) co.onclick = () => { a.overrides.clear(); renderAnonMain(); };
-    $('#btnAnon').onclick = runAnon;
+    $('#btnAnon').onclick = guard(runAnon, renderAnonMain);
     const mk = $('#btnKey'); if (mk) mk.onclick = downloadKey;
     const mj = $('#btnKeyJson'); if (mj) mj.onclick = downloadKeyJson;
   }
@@ -1041,7 +1065,7 @@
       if (!ok) return;
     }
     let folder = null;
-    if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder(); if (folder === 'cancel') return; }
+    if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder('anonymised_' + new Date().toISOString().slice(0, 10)); if (folder === 'cancel') return; }
     if (!(await prepareConversion(sel))) return;
     S.busy = true; renderAnonMain();
     busyStart('Anonymising', 'files');
@@ -1147,7 +1171,7 @@
       await sleep(400); // let the browser start the first download before the second
       await downloadKeyJson();
     }
-    busyEnd(ok + ' file' + (ok === 1 ? '' : 's') + ' anonymised' + (failed ? ', ' + failed + ' failed' : '') + ' · ' + sess.patients.size + ' patient' + (sess.patients.size === 1 ? '' : 's') + (S.anon.keySaved ? ' · key saved' : (S.anon.lastKey ? ' · key NOT saved yet' : '')));
+    busyEnd(ok + ' file' + (ok === 1 ? '' : 's') + ' anonymised' + (folder ? ' into ' + folder.label : '') + (failed ? ', ' + failed + ' failed' : '') + ' · ' + sess.patients.size + ' patient' + (sess.patients.size === 1 ? '' : 's') + (S.anon.keySaved ? ' · key saved' : (S.anon.lastKey ? ' · key NOT saved yet' : '')));
     S.busy = false; renderAnonMain();
   }
   async function downloadKey() {
@@ -1214,7 +1238,7 @@
     const n = a.loadedKey ? (await reidMatches()).filter(r => r.p).length : 0;
     m += '<div class="savebox"><span class="hint">' + n + ' file' + (n === 1 ? '' : 's') + ' to re-identify</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span>' + formatSelectHTML('outTsReid') + outputChoiceHTML(n > 1 || S.entries.some(x => x.kind === 'dicomdir')) + '<button class="btn primary" id="btnReid"' + (n && !S.busy ? '' : ' disabled') + '>Re-identify ' + (n === 1 ? 'file' : n + ' files') + '</button></div>';
     $('#anonMain').innerHTML = m; bindOutputChoice($('#anonMain')); bindFormatSelect($('#anonMain'), renderReidMain);
-    $('#btnReid').onclick = runReid;
+    $('#btnReid').onclick = guard(runReid, renderReidMain);
   }
   $('#inKey').addEventListener('change', async (ev) => {
     const f = ev.target.files[0]; ev.target.value = ''; if (!f) return;
@@ -1230,7 +1254,7 @@
     const rows = (await reidMatches()).filter(r => r.p); if (!rows.length) return;
     const many = rows.length > 1 || S.entries.some(x => x.kind === 'dicomdir');
     let folder = null;
-    if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder(); if (folder === 'cancel') return; }
+    if (many && S.out.mode === 'folder' && canFolder()) { folder = await pickFolder('reidentified_' + new Date().toISOString().slice(0, 10)); if (folder === 'cancel') return; }
     if (!(await prepareConversion(rows.map(r => r.e)))) return;
     S.busy = true; renderReidMain();
     busyStart('Re-identifying', 'files');
@@ -1270,7 +1294,7 @@
     progress(null);
     S.anon.reidResults = { ok, failed, uids, unshifted, files, summary };
     if (outs.length) { if (!many && outs.length === 1) await deliverOne(outs[0].data, outs[0].path.split('/').pop().replace(/\.dcm$/i, '') + '_reidentified.dcm', 'application/dicom'); else if (await deliver(outs, 'reidentified_' + new Date().toISOString().slice(0, 10) + '.zip', folder) === 'stopped') { S.anon.reidResults = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderReidMain(); return; } }
-    busyEnd(ok + ' file' + (ok === 1 ? '' : 's') + ' re-identified' + (failed ? ', ' + failed + ' failed' : ''));
+    busyEnd(ok + ' file' + (ok === 1 ? '' : 's') + ' re-identified' + (folder ? ' into ' + folder.label : '') + (failed ? ', ' + failed + ' failed' : ''));
     S.busy = false; renderReidMain();
   }
 
@@ -1327,15 +1351,17 @@
       m += '</div></div>';
     }
     const fmtObj = EXP.FORMATS.find(f => f.id === x.format);
-    m += '<div class="savebox"><span class="hint">' + jobs.length + ' series · ' + esc(fmtObj.name) + '</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span>' +
+    m += '<div class="savebox"><span class="hint">' + jobs.length + ' series · ' + esc(fmtObj.name) + '</span><span class="grow"></span><span id="status" role="status" aria-live="polite">' + esc(S.statusMsg || '') + '</span>' + outputChoiceHTML(true) +
       '<button class="btn primary" id="btnExport"' + (jobs.length && !S.busy ? '' : ' disabled') + '>Export ' + (jobs.length === 1 ? 'series' : jobs.length + ' series') + '</button></div>';
-    $('#expMain').innerHTML = m;
-    $('#btnExport').onclick = runExport;
+    $('#expMain').innerHTML = m; bindOutputChoice($('#expMain'));
+    $('#btnExport').onclick = guard(runExport, renderExport);
   }
   async function runExport() {
     if (S.busy) return;
     const jobs = exportJobs(); if (!jobs.length) return;
     const x = S.exp;
+    let folder = null;
+    if (S.out.mode === 'folder' && canFolder()) { folder = await pickFolder('dicom_export_' + x.format + '_' + new Date().toISOString().slice(0, 10)); if (folder === 'cancel') return; }
     if (jobs.some(files => files.some(f => TX.DECODER[f.sum.ts])) && !TX.codecsReady()) {
       setStatus('Loading image decoders (first time only)…');
       try { await TX.loadCodecs('vendor/'); } catch (err) { setStatus(err.message); }
@@ -1376,9 +1402,9 @@
     }
     if (BP.stop) { busyEnd('Stopped at series ' + i + ' of ' + jobs.length + '. Nothing was saved.', true); setStatus('Stopped. Nothing was saved.'); S.busy = false; renderExport(); return; }
     x.results = results;
-    if (outs.length && await deliver(outs, 'dicom_export_' + x.format + '_' + new Date().toISOString().slice(0, 10) + '.zip', null) === 'stopped') { x.results = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderExport(); return; }
+    if (outs.length && await deliver(outs, 'dicom_export_' + x.format + '_' + new Date().toISOString().slice(0, 10) + '.zip', folder) === 'stopped') { x.results = null; busyEnd('Stopped while packing. Nothing was saved.', true); S.busy = false; renderExport(); return; }
     const okN = results.filter(r => !r.error).length;
-    busyEnd(okN + ' volume' + (okN === 1 ? '' : 's') + ' exported' + (results.length - okN ? ', ' + (results.length - okN) + ' failed' : ''));
+    busyEnd(okN + ' volume' + (okN === 1 ? '' : 's') + ' exported' + (folder ? ' into ' + folder.label : '') + (results.length - okN ? ', ' + (results.length - okN) + ' failed' : ''));
     S.busy = false; renderExport();
   }
 
@@ -1667,6 +1693,18 @@
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#welcomeOv').hidden) closeWelcome(); });
   let seen = null; try { seen = localStorage.getItem('dicomstudio-welcomed'); } catch (e) { seen = '1'; }
   if (!seen && !window.__noWelcome) showWelcome();
+  function guard(fn, rerender) {
+    return async function () {
+      try { return await fn.apply(this, arguments); }
+      catch (err) {
+        console.error(err);
+        const msg = (err && err.message) || String(err);
+        if (BP.on) busyEnd('Stopped by an error: ' + msg, true);
+        S.busy = false; try { rerender(); } catch (e) { /* ignore */ }
+        await dialog('<h2>Something went wrong</h2><p>' + esc(msg) + '</p><p>Nothing more was saved. If it happens again, please send this message to the developer.</p>', [{ label: 'OK', value: 1, primary: true }]);
+      }
+    };
+  }
   window.__studio = { S, openInputs, buildSample, runAnon, saveEdits, openViewer };
   render();
 })();
